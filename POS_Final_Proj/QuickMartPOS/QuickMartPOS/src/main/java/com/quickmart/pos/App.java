@@ -11,7 +11,8 @@ public class App {
     public static void main(String[] args) {
         SwingUtilities.invokeLater(() -> {
             try {
-                UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+                UIManager.setLookAndFeel(UIManager.getCrossPlatformLookAndFeelClassName());
+                UIStyle.installDefaults();
                 initializeDefaults();
                 new LoginFrame().setVisible(true);
             } catch (Exception ex) {
@@ -53,3 +54,6 @@ public class App {
         }
     }
 }
+
+
+
