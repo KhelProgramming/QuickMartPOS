@@ -20,10 +20,10 @@ public final class UIStyle {
     public static final Color CARD_BG = Color.WHITE;
     public static final Color BORDER = new Color(222, 230, 236);
     public static final Color INK = new Color(24, 38, 44);
-    public static final Color MUTED = new Color(100, 116, 139);
+    public static final Color MUTED = new Color(71, 85, 105);
 
     public static final Color SUCCESS_BG = new Color(220, 252, 231);
-    public static final Color SUCCESS_FG = new Color(21, 128, 61);
+    public static final Color SUCCESS_FG = new Color(22, 101, 52);
     public static final Color WARN_BG = new Color(254, 243, 199);
     public static final Color WARN_FG = new Color(180, 83, 9);
     public static final Color DANGER_BG = new Color(254, 226, 226);
@@ -33,6 +33,24 @@ public final class UIStyle {
         UIManager.put("Panel.background", BG);
         UIManager.put("OptionPane.background", Color.WHITE);
         UIManager.put("OptionPane.messageAreaBackground", Color.WHITE);
+        UIManager.put("OptionPane.messageForeground", INK);
+        UIManager.put("Label.foreground", INK);
+        UIManager.put("Button.foreground", INK);
+        UIManager.put("Button.background", Color.WHITE);
+        UIManager.put("Button.disabledText", MUTED);
+        UIManager.put("CheckBox.foreground", INK);
+        UIManager.put("ComboBox.foreground", INK);
+        UIManager.put("ComboBox.background", Color.WHITE);
+        UIManager.put("ComboBox.selectionForeground", TEAL_DARK);
+        UIManager.put("ComboBox.selectionBackground", TEAL_SOFT);
+        for (String type : new String[]{"TextField", "FormattedTextField", "PasswordField", "TextArea"}) {
+            UIManager.put(type + ".foreground", INK);
+            UIManager.put(type + ".background", Color.WHITE);
+            UIManager.put(type + ".caretForeground", INK);
+            UIManager.put(type + ".inactiveForeground", MUTED);
+            UIManager.put(type + ".selectionForeground", TEAL_DARK);
+            UIManager.put(type + ".selectionBackground", TEAL_SOFT);
+        }
         UIManager.put("Button.font", new Font("SansSerif", Font.BOLD, 12));
         UIManager.put("Label.font", new Font("SansSerif", Font.PLAIN, 12));
         UIManager.put("TextField.font", new Font("SansSerif", Font.PLAIN, 13));
@@ -129,7 +147,7 @@ public final class UIStyle {
         table.getTableHeader().setPreferredSize(new Dimension(0, 38));
         table.getTableHeader().setReorderingAllowed(false);
 
-        table.setDefaultRenderer(Object.class, new DefaultTableCellRenderer() {
+        DefaultTableCellRenderer renderer = new DefaultTableCellRenderer() {
             @Override
             public Component getTableCellRendererComponent(JTable t, Object value,
                     boolean isSelected, boolean hasFocus, int row, int column) {
@@ -150,7 +168,9 @@ public final class UIStyle {
                 }
                 return c;
             }
-        });
+        };
+        table.setDefaultRenderer(Object.class, renderer);
+        table.setDefaultRenderer(Number.class, renderer);
     }
 
     /** Renders status/alert/action columns as colored pill badges inside JTables. */
@@ -210,3 +230,6 @@ public final class UIStyle {
         button.setBorder(new EmptyBorder(8, 14, 8, 14));
     }
 }
+
+
+
