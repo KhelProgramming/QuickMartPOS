@@ -9,6 +9,10 @@ import java.awt.*;
 import java.awt.event.*;
 import java.math.BigDecimal;
 import java.math.RoundingMode;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.sql.*;
 import java.text.DecimalFormat;
 import java.time.LocalDate;
@@ -31,7 +35,6 @@ public class POSFrame extends JFrame {
     }
 
     private Long activeSessionId;
-    private BigDecimal openingFloat = BigDecimal.ZERO;
     private UIStyle.PillLabel headerSessionPill;
 
     private final CashierPanel cashierPanel;
@@ -386,52 +389,108 @@ public class POSFrame extends JFrame {
     }
 
     private void loadOpenSession() throws SQLException {
-        String sql = "SELECT id, opening_float FROM cash_sessions "
-                + "WHERE terminal_id = ? AND user_id = ? AND status = 'OPEN' "
-                + "ORDER BY id DESC LIMIT 1";
-        try (Connection c = DB.getConnection();
-             PreparedStatement ps = c.prepareStatement(sql)) {
+        try (Connection connection = DB.getConnection()) {
+            CashSession existing = findOpenSession(connection);
+            if (existing != null && existing.userId() == user.id()) activeSessionId = existing.id();
+        }
+    }
+
+    private record CashSession(long id, int userId) {}
+
+    private static final class SessionUnavailable extends SQLException {
+        SessionUnavailable() {
+            super("This drawer session is no longer open for your account. Open your own session.");
+        }
+    }
+
+    private CashSession findOpenSession(Connection connection) throws SQLException {
+        // Prefer the current cashier's session so old duplicate sessions can each be closed by their owner.
+        String sql = "SELECT id,user_id FROM cash_sessions WHERE terminal_id=? "
+                + "AND status='OPEN' ORDER BY (user_id=?) DESC,id DESC LIMIT 1";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setInt(1, TERMINAL_ID);
             ps.setInt(2, user.id());
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    activeSessionId = rs.getLong("id");
-                    openingFloat = rs.getBigDecimal("opening_float");
-                } else {
-                    activeSessionId = null;
-                    openingFloat = BigDecimal.ZERO;
-                }
+                return rs.next() ? new CashSession(rs.getLong(1), rs.getInt(2)) : null;
             }
         }
     }
 
+    private void lockTerminal(Connection connection) throws SQLException {
+        // Serialize open, close, checkout and refund for this terminal using the existing terminal row.
+        try (PreparedStatement ps = connection.prepareStatement("SELECT id FROM terminals WHERE id=? FOR UPDATE")) {
+            ps.setInt(1, TERMINAL_ID);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) throw new SQLException("Terminal T1 is missing.");
+            }
+        }
+    }
+
+    private BigDecimal requireOpeningFloat(Connection connection, long sessionId) throws SQLException {
+        String sql = "SELECT opening_float FROM cash_sessions WHERE id=? AND terminal_id=? "
+                + "AND user_id=? AND status='OPEN'";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setLong(1, sessionId);
+            ps.setInt(2, TERMINAL_ID);
+            ps.setInt(3, user.id());
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) throw new SessionUnavailable();
+                return rs.getBigDecimal(1);
+            }
+        }
+    }
+
+    private void endLocalSession() {
+        activeSessionId = null;
+        cashierPanel.resetOrder();
+        syncSessionUI();
+    }
+
     private void openSession() {
-        if (activeSessionId != null) {
-            info("Session #" + activeSessionId + " is already open.");
+        try (Connection connection = DB.getConnection()) {
+            if (resumeSession(findOpenSession(connection))) return;
+        } catch (SQLException ex) {
+            error("Could not check the drawer: " + ex.getMessage());
             return;
         }
+
         String value = JOptionPane.showInputDialog(this, "Enter opening cash float (PHP):", "0.00");
         if (value == null) return;
         try {
-            BigDecimal amount = new BigDecimal(value.trim()).setScale(2, RoundingMode.HALF_UP);
-            if (amount.signum() < 0) throw new NumberFormatException();
-            try (Connection c = DB.getConnection();
-                 PreparedStatement ps = c.prepareStatement(
-                         "INSERT INTO cash_sessions(user_id,terminal_id,opening_float,status) VALUES(?,?,?,'OPEN')",
-                         Statement.RETURN_GENERATED_KEYS)) {
-                ps.setInt(1, user.id());
-                ps.setInt(2, TERMINAL_ID);
-                ps.setBigDecimal(3, amount);
-                ps.executeUpdate();
-                try (ResultSet rs = ps.getGeneratedKeys()) {
-                    rs.next();
-                    activeSessionId = rs.getLong(1);
+            BigDecimal amount = parseCash(value);
+            Long sessionId = null;
+            CashSession existing;
+            try (Connection connection = DB.getConnection()) {
+                connection.setAutoCommit(false);
+                try {
+                    lockTerminal(connection);
+                    existing = findOpenSession(connection);
+                    if (existing == null) {
+                        String sql = "INSERT INTO cash_sessions(user_id,terminal_id,opening_float,status) "
+                                + "VALUES(?,?,?,'OPEN')";
+                        try (PreparedStatement ps = connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)) {
+                            ps.setInt(1, user.id());
+                            ps.setInt(2, TERMINAL_ID);
+                            ps.setBigDecimal(3, amount);
+                            ps.executeUpdate();
+                            try (ResultSet rs = ps.getGeneratedKeys()) {
+                                if (!rs.next()) throw new SQLException("Could not obtain the new session ID.");
+                                sessionId = rs.getLong(1);
+                            }
+                        }
+                        audit(connection, "OPEN_SESSION", "Opened session #" + sessionId + " with PHP " + amount);
+                    }
+                    connection.commit();
+                } catch (SQLException ex) {
+                    connection.rollback();
+                    throw ex;
                 }
             }
-            openingFloat = amount;
-            audit("OPEN_SESSION", "Opened session #" + activeSessionId + " with PHP " + amount);
+            if (resumeSession(existing)) return;
+            activeSessionId = sessionId;
             syncSessionUI();
-            info("Session #" + activeSessionId + " opened successfully.");
+            info("Session #" + activeSessionId + " opened successfully."
+                    + (amount.signum() == 0 ? "\nThe drawer has no opening cash. Ask for exact payment until it has cash for change." : ""));
         } catch (NumberFormatException ex) {
             error("Enter a valid non-negative amount.");
         } catch (SQLException ex) {
@@ -439,66 +498,96 @@ public class POSFrame extends JFrame {
         }
     }
 
-    private BigDecimal sessionSalesTotal(long sessionId) throws SQLException {
-        String sql = "SELECT COALESCE(SUM(total),0) FROM sales WHERE session_id=? AND status='COMPLETED'";
-        try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+    private boolean resumeSession(CashSession session) {
+        if (activeSessionId != null && (session == null || activeSessionId != session.id())) endLocalSession();
+        if (session == null) return false;
+        if (session.userId() != user.id()) {
+            info("Another user has an open drawer on T1. The session owner must close it first.");
+        } else {
+            activeSessionId = session.id();
+            syncSessionUI();
+            info("A cashier session is already open for your account.");
+        }
+        return true;
+    }
+
+    private record DrawerActivity(BigDecimal sales, BigDecimal refunds) {
+        BigDecimal netCash() {
+            return sales.subtract(refunds);
+        }
+    }
+
+    private DrawerActivity drawerActivity(Connection connection, long sessionId) throws SQLException {
+        // Count cash collected in the sale's original session, then subtract payouts from this drawer.
+        String sql = "SELECT (SELECT COALESCE(SUM(s.total),0) FROM sales s WHERE s.session_id=? "
+                + "AND (s.status='COMPLETED' OR EXISTS "
+                + "(SELECT 1 FROM sale_reversals r WHERE r.sale_id=s.id))) AS cash_sales, "
+                + "(SELECT COALESCE(SUM(amount),0) FROM sale_reversals WHERE session_id=?) AS refunds";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
             ps.setLong(1, sessionId);
-            try (ResultSet rs = ps.executeQuery()) { rs.next(); return rs.getBigDecimal(1); }
+            ps.setLong(2, sessionId);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return new DrawerActivity(rs.getBigDecimal("cash_sales"), rs.getBigDecimal("refunds"));
+            }
         }
     }
 
     private void closeSession() {
         if (activeSessionId == null) {
-            info("There is no open session.");
+            info("There is no open session for your account.");
             return;
         }
+        long sessionId = activeSessionId;
         try {
-            BigDecimal expected = openingFloat.add(sessionSalesTotal(activeSessionId))
-                    .setScale(2, RoundingMode.HALF_UP);
-
+            BigDecimal expected;
+            try (Connection connection = DB.getConnection()) {
+                expected = requireOpeningFloat(connection, sessionId).add(drawerActivity(connection, sessionId).netCash());
+            }
+            String draftWarning = cashierPanel.cartModel.getRowCount() == 0 ? ""
+                    : "\nClosing the session will discard the current unsold cart.";
             String value = JOptionPane.showInputDialog(this,
-                    "Expected cash: PHP " + money(expected) + "\nEnter actual cash counted:",
-                    money(expected));
+                    "Expected cash: PHP " + money(expected) + draftWarning + "\nEnter actual cash counted:",
+                    expected.toPlainString());
             if (value == null) return;
-
-            BigDecimal actual = new BigDecimal(value.trim()).setScale(2, RoundingMode.HALF_UP);
-            if (actual.signum() < 0) throw new NumberFormatException();
-
+            BigDecimal actual = parseCash(value);
             BigDecimal variance = actual.subtract(expected);
-
-            String sql = "UPDATE cash_sessions "
-                    + "SET expected_cash=?, actual_cash=?, variance=?, "
-                    + "status='CLOSED', closed_at=NOW() "
-                    + "WHERE id=? AND user_id=? AND status='OPEN'";
-
-            try (Connection c = DB.getConnection();
-                 PreparedStatement ps = c.prepareStatement(sql)) {
-                ps.setBigDecimal(1, expected);
-                ps.setBigDecimal(2, actual);
-                ps.setBigDecimal(3, variance);
-                ps.setLong(4, activeSessionId);
-                ps.setInt(5, user.id());
-
-                int updated = ps.executeUpdate();
-                if (updated != 1) {
-                    error("This session is no longer open or does not belong to your account.");
-                    return;
+            try (Connection connection = DB.getConnection()) {
+                connection.setAutoCommit(false);
+                try {
+                    lockTerminal(connection);
+                    BigDecimal currentExpected = requireOpeningFloat(connection, sessionId)
+                            .add(drawerActivity(connection, sessionId).netCash());
+                    if (currentExpected.compareTo(expected) != 0) {
+                        throw new SQLException("Drawer activity changed while you were counting cash. Reopen the dialog and recount.");
+                    }
+                    String sql = "UPDATE cash_sessions SET expected_cash=?,actual_cash=?,variance=?,"
+                            + "status='CLOSED',closed_at=NOW() WHERE id=? AND status='OPEN' AND user_id=?";
+                    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+                        ps.setBigDecimal(1, expected);
+                        ps.setBigDecimal(2, actual);
+                        ps.setBigDecimal(3, variance);
+                        ps.setLong(4, sessionId);
+                        ps.setInt(5, user.id());
+                        if (ps.executeUpdate() != 1) throw new SessionUnavailable();
+                    }
+                    audit(connection, "CLOSE_SESSION", "Closed session #" + sessionId + "; variance PHP " + variance);
+                    connection.commit();
+                } catch (SQLException ex) {
+                    connection.rollback();
+                    throw ex;
                 }
             }
-
-            audit("CLOSE_SESSION", "Closed session #" + activeSessionId + "; variance PHP " + variance);
-            activeSessionId = null;
-            openingFloat = BigDecimal.ZERO;
-            syncSessionUI();
-
+            endLocalSession();
             JOptionPane.showMessageDialog(this,
                     "Session closed.\nExpected: PHP " + money(expected)
-                    + "\nActual: PHP " + money(actual)
-                    + "\nVariance: PHP " + money(variance),
+                    + "\nActual: PHP " + money(actual) + "\nVariance: PHP " + money(variance),
                     "Cash Reconciliation", JOptionPane.INFORMATION_MESSAGE);
-
         } catch (NumberFormatException ex) {
             error("Enter a valid non-negative amount.");
+        } catch (SessionUnavailable ex) {
+            endLocalSession();
+            error(ex.getMessage());
         } catch (SQLException ex) {
             error("Could not close session: " + ex.getMessage());
         }
@@ -510,15 +599,24 @@ public class POSFrame extends JFrame {
             return;
         }
         try {
-            BigDecimal sales = sessionSalesTotal(activeSessionId);
-            BigDecimal expected = openingFloat.add(sales);
+            BigDecimal openingFloat;
+            DrawerActivity activity;
+            try (Connection connection = DB.getConnection()) {
+                openingFloat = requireOpeningFloat(connection, activeSessionId);
+                activity = drawerActivity(connection, activeSessionId);
+            }
+            BigDecimal expected = openingFloat.add(activity.netCash());
             JOptionPane.showMessageDialog(this,
                     "SESSION RECONCILIATION\n\nSession: #" + activeSessionId
                     + "\nOpening cash: PHP " + money(openingFloat)
-                    + "\nCompleted sales: PHP " + money(sales)
+                    + "\nCash sales: PHP " + money(activity.sales())
+                    + "\nRefunds paid: PHP " + money(activity.refunds())
                     + "\nExpected cash: PHP " + money(expected)
-                    + "\n\nUse 'Close & Reconcile Session' to enter the actual cash counted.",
+                    + "\n\nUse Close session to enter the actual cash counted.",
                     "Reconcile", JOptionPane.INFORMATION_MESSAGE);
+        } catch (SessionUnavailable ex) {
+            endLocalSession();
+            error(ex.getMessage());
         } catch (SQLException ex) { error(ex.getMessage()); }
     }
 
@@ -552,13 +650,20 @@ public class POSFrame extends JFrame {
     }
 
     private void audit(String action, String details) {
-        try (Connection c = DB.getConnection();
-             PreparedStatement ps = c.prepareStatement(
-                     "INSERT INTO audit_logs(user_id,terminal_id,action,details) VALUES(?,?,?,?)")) {
-            ps.setInt(1, user.id()); ps.setInt(2, TERMINAL_ID);
-            ps.setString(3, action); ps.setString(4, details);
-            ps.executeUpdate();
+        try (Connection connection = DB.getConnection()) {
+            audit(connection, action, details);
         } catch (SQLException ex) { ex.printStackTrace(); }
+    }
+
+    private void audit(Connection connection, String action, String details) throws SQLException {
+        String sql = "INSERT INTO audit_logs(user_id,terminal_id,action,details) VALUES(?,?,?,?)";
+        try (PreparedStatement ps = connection.prepareStatement(sql)) {
+            ps.setInt(1, user.id());
+            ps.setInt(2, TERMINAL_ID);
+            ps.setString(3, action);
+            ps.setString(4, details);
+            ps.executeUpdate();
+        }
     }
 
     private void signOut() {
@@ -581,6 +686,14 @@ public class POSFrame extends JFrame {
     private void error(String text) {
         JOptionPane.showMessageDialog(this, text, "QuickMart POS", JOptionPane.ERROR_MESSAGE);
     }
+    private static BigDecimal parseCash(String value) {
+        String text = value.trim();
+        if (text.matches("[0-9]{1,3}(,[0-9]{3})+(\\.[0-9]+)?")) text = text.replace(",", "");
+        BigDecimal amount = new BigDecimal(text);
+        if (amount.signum() < 0) throw new NumberFormatException();
+        return amount.setScale(2, RoundingMode.HALF_UP);
+    }
+
     private static String money(BigDecimal value) {
         return new DecimalFormat("#,##0.00").format(value == null ? BigDecimal.ZERO : value);
     }
@@ -609,6 +722,8 @@ public class POSFrame extends JFrame {
     // 1. CASHIER POS PANEL (Search + 3-Col Clickable Cards + Unified Cart)
     // =========================================================================
     private class CashierPanel extends JPanel {
+        private static final String ACTIVE_PRODUCT_BY_ID =
+                "SELECT id,barcode,name,category,price,discount_percent,stock FROM products WHERE id=? AND active=1";
         private final JTextField searchField = new JTextField();
         private final JTextField barcodeField = new JTextField();
         private final JTextField cashField = new JTextField();
@@ -623,7 +738,16 @@ public class POSFrame extends JFrame {
                 new Object[]{"ID","Product","Barcode","Price","Qty","Total","Regular price","Discount %"}, 0) {
             @Override public boolean isCellEditable(int r, int c) { return false; }
         };
-        private final JTable cartTable = new JTable(cartModel);
+        private final JTable cartTable = new JTable(cartModel) {
+            @Override public String getToolTipText(MouseEvent event) {
+                int row = rowAtPoint(event.getPoint());
+                int column = columnAtPoint(event.getPoint());
+                if (row >= 0 && column >= 0 && convertColumnIndexToModel(column) == 1) {
+                    return String.valueOf(getValueAt(row, column));
+                }
+                return super.getToolTipText(event);
+            }
+        };
         private final JPanel productGrid = new JPanel(new GridLayout(0, 3, 12, 12));
         private final JPanel categoryBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 4));
         private String selectedCategory = "All";
@@ -652,7 +776,7 @@ public class POSFrame extends JFrame {
 
             JPanel browse = buildProductBrowser();
             JPanel order = buildCartAndCheckoutPanel();
-            order.setPreferredSize(new Dimension(420, 10));
+            order.setPreferredSize(new Dimension(440, 10));
 
             add(browse, BorderLayout.CENTER);
             add(order, BorderLayout.EAST);
@@ -667,6 +791,10 @@ public class POSFrame extends JFrame {
             cartTable.getColumnModel().getColumn(2).setWidth(0);
             cartTable.removeColumn(cartTable.getColumnModel().getColumn(7));
             cartTable.removeColumn(cartTable.getColumnModel().getColumn(6));
+            cartTable.getColumnModel().getColumn(1).setPreferredWidth(190);
+            cartTable.getColumnModel().getColumn(3).setPreferredWidth(68);
+            cartTable.getColumnModel().getColumn(4).setPreferredWidth(46);
+            cartTable.getColumnModel().getColumn(5).setPreferredWidth(78);
 
             barcodeField.addActionListener(e -> addBarcode());
 
@@ -716,7 +844,8 @@ public class POSFrame extends JFrame {
             searchWrapper.setBorder(BorderFactory.createCompoundBorder(
                     BorderFactory.createLineBorder(UIStyle.BORDER),
                     new EmptyBorder(2, 10, 2, 10)));
-            JLabel searchIcon = new JLabel("🔍");
+            JLabel searchLabel = new JLabel("Search products");
+            searchLabel.setLabelFor(searchField);
             searchField.setBorder(new EmptyBorder(6, 4, 6, 4));
             searchField.setBackground(new Color(248, 250, 252));
             searchField.setToolTipText("Type product name or barcode to filter");
@@ -727,7 +856,7 @@ public class POSFrame extends JFrame {
             clearSearch.setForeground(MUTED);
             clearSearch.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
             clearSearch.addActionListener(e -> searchField.setText(""));
-            searchWrapper.add(searchIcon, BorderLayout.WEST);
+            searchWrapper.add(searchLabel, BorderLayout.WEST);
             searchWrapper.add(searchField, BorderLayout.CENTER);
             searchWrapper.add(clearSearch, BorderLayout.EAST);
 
@@ -953,6 +1082,8 @@ public class POSFrame extends JFrame {
             JPanel barcodeRow = new JPanel(new BorderLayout(6, 0));
             barcodeRow.setOpaque(false);
             barcodeRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+            JLabel barcodeLabel = new JLabel("Barcode");
+            barcodeLabel.setLabelFor(barcodeField);
             barcodeField.setToolTipText("Scan or type barcode and press Enter (F2)");
             JButton addBtn = new JButton("Add");
             JButton findBtn = new JButton("Lookup");
@@ -960,6 +1091,7 @@ public class POSFrame extends JFrame {
             barcodeBtns.setOpaque(false);
             barcodeBtns.add(addBtn);
             barcodeBtns.add(findBtn);
+            barcodeRow.add(barcodeLabel, BorderLayout.WEST);
             barcodeRow.add(barcodeField, BorderLayout.CENTER);
             barcodeRow.add(barcodeBtns, BorderLayout.EAST);
 
@@ -973,14 +1105,12 @@ public class POSFrame extends JFrame {
             JScrollPane scroll = new JScrollPane(cartTable);
             scroll.setBorder(BorderFactory.createLineBorder(UIStyle.BORDER));
 
-            JPanel itemActions = new JPanel(new GridLayout(1, 3, 6, 0));
+            JPanel itemActions = new JPanel(new GridLayout(1, 2, 6, 0));
             itemActions.setOpaque(false);
             JButton qtyBtn = new JButton("Edit Qty");
             JButton removeBtn = new JButton("Remove Item");
-            JButton refreshBtn = new JButton("Sync Prices");
             itemActions.add(qtyBtn);
             itemActions.add(removeBtn);
-            itemActions.add(refreshBtn);
 
             center.add(scroll, BorderLayout.CENTER);
             center.add(itemActions, BorderLayout.SOUTH);
@@ -1016,6 +1146,7 @@ public class POSFrame extends JFrame {
             cashRow.setOpaque(false);
             cashRow.setAlignmentX(Component.LEFT_ALIGNMENT);
             JLabel cashLbl = new JLabel("Cash Received (PHP):");
+            cashLbl.setLabelFor(cashField);
             cashLbl.setFont(new Font("SansSerif", Font.BOLD, 12));
             cashField.setHorizontalAlignment(SwingConstants.RIGHT);
             cashField.setFont(new Font("SansSerif", Font.BOLD, 15));
@@ -1044,7 +1175,6 @@ public class POSFrame extends JFrame {
             findBtn.addActionListener(e -> findProduct());
             qtyBtn.addActionListener(e -> changeQuantity());
             removeBtn.addActionListener(e -> removeSelected());
-            refreshBtn.addActionListener(e -> refreshPrices());
             return panel;
         }
 
@@ -1161,13 +1291,13 @@ public class POSFrame extends JFrame {
         private void updateChangePreview() {
             BigDecimal total = cartTotal();
             String raw = cashField.getText().trim();
-            if (raw.isEmpty() || total.signum() == 0) {
+            if (raw.isEmpty() || cartModel.getRowCount() == 0) {
                 changeLabel.setText("PHP 0.00");
                 changeLabel.setForeground(MUTED);
                 return;
             }
             try {
-                BigDecimal tender = new BigDecimal(raw).setScale(2, RoundingMode.HALF_UP);
+                BigDecimal tender = parseCash(raw);
                 BigDecimal diff = tender.subtract(total);
                 if (diff.signum() < 0) {
                     changeLabel.setText("Short PHP " + money(diff.abs()));
@@ -1228,12 +1358,15 @@ public class POSFrame extends JFrame {
         }
 
         private Product getProductById(int id) throws SQLException {
-            String sql = "SELECT id,barcode,name,category,price,discount_percent,stock FROM products WHERE id=? AND active=1";
-            try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
-                ps.setInt(1, id);
-                try (ResultSet rs = ps.executeQuery()) {
-                    return rs.next() ? readProduct(rs) : null;
-                }
+            try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(ACTIVE_PRODUCT_BY_ID)) {
+                return getProductById(ps, id);
+            }
+        }
+
+        private Product getProductById(PreparedStatement ps, int id) throws SQLException {
+            ps.setInt(1, id);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? readProduct(rs) : null;
             }
         }
 
@@ -1265,37 +1398,57 @@ public class POSFrame extends JFrame {
             if (cartModel.getRowCount() == 0) return;
             if (JOptionPane.showConfirmDialog(this, "Clear all items in the current sale?",
                     "Cancel sale", JOptionPane.YES_NO_OPTION) == JOptionPane.YES_OPTION) {
-                cartModel.setRowCount(0);
-                cashField.setText("");
-                updateTotal();
+                resetOrder();
             }
         }
 
-        private void refreshPrices() {
-            for (int i = 0; i < cartModel.getRowCount(); i++) {
-                try {
-                    Product product = getProductById((int) cartModel.getValueAt(i, 0));
-                    if (product != null) setCartItem(i, product, (int) cartModel.getValueAt(i, 4));
-                } catch (SQLException ex) { error(ex.getMessage()); }
-            }
+        private void resetOrder() {
+            cartModel.setRowCount(0);
+            cashField.setText("");
             updateTotal();
+        }
+
+        private String checkCartForCheckout(Connection connection) throws SQLException {
+            var products = new java.util.ArrayList<Product>();
+            try (PreparedStatement ps = connection.prepareStatement(ACTIVE_PRODUCT_BY_ID + " FOR UPDATE")) {
+                for (int row = 0; row < cartModel.getRowCount(); row++) {
+                    Product product = getProductById(ps, (int) cartModel.getValueAt(row, 0));
+                    if (product == null) {
+                        cartTable.setRowSelectionInterval(row, row);
+                        return cartModel.getValueAt(row, 1) + " is no longer available. Use Remove Item to continue.";
+                    }
+                    if ((int) cartModel.getValueAt(row, 4) > product.stock()) {
+                        cartTable.setRowSelectionInterval(row, row);
+                        return "Insufficient stock for " + product.name() + ". Available: " + product.stock()
+                                + ". Use Edit Qty or Remove Item to continue.";
+                    }
+                    products.add(product);
+                }
+            }
+
+            boolean pricesChanged = false;
+            for (int row = 0; row < products.size(); row++) {
+                Product product = products.get(row);
+                BigDecimal previousPrice = (BigDecimal) cartModel.getValueAt(row, 6);
+                BigDecimal previousDiscount = (BigDecimal) cartModel.getValueAt(row, 7);
+                if (previousPrice.compareTo(product.price()) != 0 || previousDiscount.compareTo(product.discountPercent()) != 0) {
+                    setCartItem(row, product, (int) cartModel.getValueAt(row, 4));
+                    pricesChanged = true;
+                }
+            }
+            if (!pricesChanged) return null;
+            updateTotal();
+            return "Prices or discounts changed. Updated total: PHP " + money(cartTotal())
+                    + ".\nReview the cart and cash received, then click Complete Sale again.";
         }
 
         private void completeSale() {
             if (activeSessionId == null) { error("Open a cashier session first."); return; }
             if (cartModel.getRowCount() == 0) { error("The cart is empty."); return; }
 
-            BigDecimal total = cartTotal();
+            BigDecimal total;
             BigDecimal tender;
-            try {
-                tender = new BigDecimal(cashField.getText().trim()).setScale(2, RoundingMode.HALF_UP);
-                if (tender.compareTo(total) < 0) { error("Cash received is less than the total."); return; }
-            } catch (Exception ex) {
-                error("Enter a valid cash received amount.");
-                return;
-            }
-
-            BigDecimal change = tender.subtract(total).setScale(2, RoundingMode.HALF_UP);
+            BigDecimal change;
             String receiptNo = "QM-" + LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
                     + "-" + (System.currentTimeMillis() % 10000);
             StringBuilder receipt = new StringBuilder();
@@ -1309,6 +1462,28 @@ public class POSFrame extends JFrame {
             try (Connection c = DB.getConnection()) {
                 c.setAutoCommit(false);
                 try {
+                    lockTerminal(c);
+                    BigDecimal openingCash = requireOpeningFloat(c, activeSessionId);
+                    String cartMessage = checkCartForCheckout(c);
+                    if (cartMessage != null) {
+                        c.rollback();
+                        info(cartMessage);
+                        return;
+                    }
+                    total = cartTotal();
+                    try {
+                        tender = parseCash(cashField.getText());
+                    } catch (NumberFormatException ex) {
+                        throw new SQLException("Enter a valid cash received amount.");
+                    }
+                    if (tender.compareTo(total) < 0) throw new SQLException("Cash received is less than the total.");
+                    change = tender.subtract(total).setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal drawerCash = openingCash.add(drawerActivity(c, activeSessionId).netCash());
+                    // Change comes from the drawer before this sale's tender is added.
+                    if (change.signum() > 0 && change.compareTo(drawerCash) > 0) {
+                        throw new SQLException("Not enough cash in the drawer for PHP " + money(change)
+                                + " change. Available: PHP " + money(drawerCash) + ". Ask for exact payment.");
+                    }
                     long saleId;
                     String saleSql = "INSERT INTO sales(receipt_no,request_id,session_id,user_id,terminal_id,total,tender,change_amount,status) "
                             + "VALUES(?,?,?,?,?,?,?,?,'COMPLETED')";
@@ -1344,7 +1519,7 @@ public class POSFrame extends JFrame {
                             ps.setInt(2, productId);
                             ps.setInt(3, quantity);
                             if (ps.executeUpdate() != 1)
-                                throw new SQLException("Insufficient stock for " + productName + ". Refresh the cart.");
+                                throw new SQLException("Insufficient stock for " + productName + ". Review the cart.");
                         }
 
                         try (PreparedStatement ps = c.prepareStatement(
@@ -1378,20 +1553,16 @@ public class POSFrame extends JFrame {
                                 .append(" = PHP ").append(money(lineTotal)).append("\n");
                     }
 
-                    try (PreparedStatement ps = c.prepareStatement(
-                            "INSERT INTO audit_logs(user_id,terminal_id,action,details) VALUES(?,?,'COMPLETE_SALE',?)")) {
-                        ps.setInt(1, user.id());
-                        ps.setInt(2, TERMINAL_ID);
-                        ps.setString(3, "Sale " + receiptNo + " total PHP " + total);
-                        ps.executeUpdate();
-                    }
+                    audit(c, "COMPLETE_SALE", "Sale " + receiptNo + " total PHP " + total);
                     c.commit();
                 } catch (Exception ex) {
                     c.rollback();
                     throw ex;
-                } finally {
-                    c.setAutoCommit(true);
                 }
+            } catch (SessionUnavailable ex) {
+                endLocalSession();
+                error("Sale was not completed: " + ex.getMessage());
+                return;
             } catch (Exception ex) {
                 error("Sale was not completed: " + ex.getMessage());
                 return;
@@ -1404,13 +1575,11 @@ public class POSFrame extends JFrame {
             receipt.append("Thank you for shopping!\n");
             receipt.append("Educational receipt; not a tax invoice.\n");
 
-            cartModel.setRowCount(0);
-            cashField.setText("");
-            updateTotal();
+            resetOrder();
             productsPanel.reload();
             reloadProductCards();
             reportsPanel.reload();
-            new ReceiptDialog(POSFrame.this, receipt.toString()).setVisible(true);
+            new ReceiptDialog(POSFrame.this, receiptNo, receipt.toString()).setVisible(true);
         }
     }
 
@@ -1498,11 +1667,12 @@ public class POSFrame extends JFrame {
             JTextField price = new JTextField("0.00", 22);
             JTextField discount = new JTextField("0.00", 22);
             JTextField stock = new JTextField("0", 22);
-            int oldStock = 0;
+            final int oldStock;
+            final int originalVersion;
             byte[] existingPhoto = null;
 
             if (id != null) {
-                String sql = "SELECT barcode,name,category,price,discount_percent,stock,photo_jpeg FROM products WHERE id=?";
+                String sql = "SELECT barcode,name,category,price,discount_percent,stock,photo_jpeg,version FROM products WHERE id=?";
                 try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
                     ps.setInt(1, id);
                     try (ResultSet rs = ps.executeQuery()) {
@@ -1512,11 +1682,15 @@ public class POSFrame extends JFrame {
                         category.setText(rs.getString("category"));
                         price.setText(rs.getBigDecimal("price").toPlainString());
                         discount.setText(rs.getBigDecimal("discount_percent").toPlainString());
+                        originalVersion = rs.getInt("version");
                         oldStock = rs.getInt("stock");
                         stock.setText(String.valueOf(oldStock));
                         existingPhoto = rs.getBytes("photo_jpeg");
                     }
                 } catch (SQLException ex) { error(ex.getMessage()); return; }
+            } else {
+                oldStock = 0;
+                originalVersion = 0;
             }
 
             // Side-by-side form so long product names never clip
@@ -1532,6 +1706,7 @@ public class POSFrame extends JFrame {
                 gc.gridx = 0; gc.gridy = i; gc.weightx = 0.35;
                 JLabel lbl = new JLabel(labels[i]);
                 lbl.setFont(new Font("SansSerif", Font.BOLD, 12));
+                lbl.setLabelFor(fields[i]);
                 form.add(lbl, gc);
 
                 gc.gridx = 1; gc.weightx = 0.65;
@@ -1547,70 +1722,90 @@ public class POSFrame extends JFrame {
             editor.add(form, BorderLayout.CENTER);
             editor.add(photo, BorderLayout.EAST);
 
-            int answer = JOptionPane.showConfirmDialog(this, editor, id == null ? "Add Product" : "Update Product",
-                    JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
-            if (answer != JOptionPane.OK_OPTION) return;
-
-            try {
-                BigDecimal p = new BigDecimal(price.getText().trim()).setScale(2, RoundingMode.HALF_UP);
-                BigDecimal discountPercent;
+            JButton save = new JButton("Save");
+            UIStyle.styleButton(save, NAVY, Color.WHITE);
+            JOptionPane pane = new JOptionPane(editor, JOptionPane.PLAIN_MESSAGE, JOptionPane.DEFAULT_OPTION,
+                    null, new Object[]{save, "Cancel"}, save);
+            JDialog dialog = pane.createDialog(this, id == null ? "Add Product" : "Update Product");
+            dialog.getRootPane().setDefaultButton(save);
+            save.addActionListener(e -> {
                 try {
-                    discountPercent = new BigDecimal(discount.getText().trim());
-                } catch (NumberFormatException ex) {
-                    throw new IllegalArgumentException("Enter a discount from 0 to 100 percent.");
-                }
-                if (discountPercent.signum() < 0 || discountPercent.compareTo(BigDecimal.valueOf(100)) > 0) {
-                    throw new IllegalArgumentException("Enter a discount from 0 to 100 percent.");
-                }
-                discountPercent = discountPercent.setScale(2, RoundingMode.HALF_UP);
-                int qty = Integer.parseInt(stock.getText().trim());
-                if (barcode.getText().isBlank() || name.getText().isBlank() || p.signum() < 0 || qty < 0)
-                    throw new IllegalArgumentException("Complete all fields using valid values.");
-
-                try (Connection c = DB.getConnection()) {
-                    if (id == null) {
-                        try (PreparedStatement ps = c.prepareStatement(
-                                "INSERT INTO products(barcode,name,category,price,discount_percent,stock,photo_jpeg) VALUES(?,?,?,?,?,?,?)")) {
-                            ps.setString(1, barcode.getText().trim());
-                            ps.setString(2, name.getText().trim());
-                            ps.setString(3, category.getText().trim());
-                            ps.setBigDecimal(4, p);
-                            ps.setBigDecimal(5, discountPercent);
-                            ps.setInt(6, qty);
-                            ps.setBytes(7, photo.jpeg());
-                            ps.executeUpdate();
-                        }
-                        audit("ADD_PRODUCT", name.getText().trim());
-                    } else {
-                        try (PreparedStatement ps = c.prepareStatement(
-                                "UPDATE products SET barcode=?,name=?,category=?,price=?,discount_percent=?,stock=?,"
-                                + "photo_jpeg=CASE WHEN ? THEN ? ELSE photo_jpeg END,version=version+1 WHERE id=?")) {
-                            ps.setString(1, barcode.getText().trim());
-                            ps.setString(2, name.getText().trim());
-                            ps.setString(3, category.getText().trim());
-                            ps.setBigDecimal(4, p);
-                            ps.setBigDecimal(5, discountPercent);
-                            ps.setInt(6, qty);
-                            ps.setBoolean(7, photo.changed());
-                            ps.setBytes(8, photo.jpeg());
-                            ps.setInt(9, id);
-                            ps.executeUpdate();
-                        }
-                        int delta = qty - oldStock;
-                        if (delta != 0) {
-                            try (PreparedStatement ps = c.prepareStatement(
-                                    "INSERT INTO stock_movements(product_id,user_id,movement_type,quantity_delta,reason) "
-                                    + "VALUES(?,?,'ADJUSTMENT',?,'Stock changed from product editor')")) {
-                                ps.setInt(1, id); ps.setInt(2, user.id()); ps.setInt(3, delta); ps.executeUpdate();
-                            }
-                        }
-                        audit("UPDATE_PRODUCT", name.getText().trim());
+                    BigDecimal p = new BigDecimal(price.getText().trim());
+                    if (p.signum() < 0) throw new IllegalArgumentException("Enter a non-negative regular price.");
+                    p = p.setScale(2, RoundingMode.HALF_UP);
+                    BigDecimal discountPercent;
+                    try {
+                        discountPercent = new BigDecimal(discount.getText().trim());
+                    } catch (NumberFormatException ex) {
+                        throw new IllegalArgumentException("Enter a discount from 0 to 100 percent.");
                     }
+                    if (discountPercent.signum() < 0 || discountPercent.compareTo(BigDecimal.valueOf(100)) > 0) {
+                        throw new IllegalArgumentException("Enter a discount from 0 to 100 percent.");
+                    }
+                    discountPercent = discountPercent.setScale(2, RoundingMode.HALF_UP);
+                    int qty = Integer.parseInt(stock.getText().trim());
+                    if (barcode.getText().isBlank() || name.getText().isBlank() || qty < 0)
+                        throw new IllegalArgumentException("Complete all fields using valid values.");
+
+                    try (Connection c = DB.getConnection()) {
+                        c.setAutoCommit(false);
+                        try {
+                            if (id == null) {
+                                try (PreparedStatement ps = c.prepareStatement(
+                                        "INSERT INTO products(barcode,name,category,price,discount_percent,stock,photo_jpeg) VALUES(?,?,?,?,?,?,?)")) {
+                                    ps.setString(1, barcode.getText().trim());
+                                    ps.setString(2, name.getText().trim());
+                                    ps.setString(3, category.getText().trim());
+                                    ps.setBigDecimal(4, p);
+                                    ps.setBigDecimal(5, discountPercent);
+                                    ps.setInt(6, qty);
+                                    ps.setBytes(7, photo.jpeg());
+                                    ps.executeUpdate();
+                                }
+                                audit(c, "ADD_PRODUCT", name.getText().trim());
+                            } else {
+                                try (PreparedStatement ps = c.prepareStatement(
+                                        "UPDATE products SET barcode=?,name=?,category=?,price=?,discount_percent=?,stock=?,"
+                                        + "photo_jpeg=CASE WHEN ? THEN ? ELSE photo_jpeg END,version=version+1 WHERE id=? AND version=?")) {
+                                    ps.setString(1, barcode.getText().trim());
+                                    ps.setString(2, name.getText().trim());
+                                    ps.setString(3, category.getText().trim());
+                                    ps.setBigDecimal(4, p);
+                                    ps.setBigDecimal(5, discountPercent);
+                                    ps.setInt(6, qty);
+                                    ps.setBoolean(7, photo.changed());
+                                    ps.setBytes(8, photo.jpeg());
+                                    ps.setInt(9, id);
+                                    ps.setInt(10, originalVersion);
+                                    if (ps.executeUpdate() != 1) {
+                                        throw new SQLException("This product changed while you were editing. Reopen it and try again.");
+                                    }
+                                }
+                                int delta = qty - oldStock;
+                                if (delta != 0) {
+                                    try (PreparedStatement ps = c.prepareStatement(
+                                            "INSERT INTO stock_movements(product_id,user_id,movement_type,quantity_delta,reason) "
+                                            + "VALUES(?,?,'ADJUSTMENT',?,'Stock changed from product editor')")) {
+                                        ps.setInt(1, id); ps.setInt(2, user.id()); ps.setInt(3, delta); ps.executeUpdate();
+                                    }
+                                }
+                                audit(c, "UPDATE_PRODUCT", name.getText().trim());
+                            }
+                            c.commit();
+                        } catch (SQLException ex) {
+                            c.rollback();
+                            throw ex;
+                        }
+                    }
+                    dialog.dispose();
+                    reload();
+                } catch (Exception ex) {
+                    JOptionPane.showMessageDialog(dialog, "Could not save product: " + ex.getMessage(),
+                            "QuickMart POS", JOptionPane.ERROR_MESSAGE);
                 }
-                reload();
-            } catch (Exception ex) {
-                error("Could not save product: " + ex.getMessage());
-            }
+            });
+            dialog.setVisible(true);
+            dialog.dispose();
         }
 
         private void deactivateSelected() {
@@ -1671,6 +1866,9 @@ public class POSFrame extends JFrame {
         private final DefaultTableModel model = new DefaultTableModel(
                 new Object[]{"Product", "Barcode", "Category", "Current stock", "Alert"}, 0) {
             @Override public boolean isCellEditable(int row, int column) { return false; }
+            @Override public Class<?> getColumnClass(int column) {
+                return column == 3 ? Integer.class : String.class;
+            }
         };
         private final JTable table = new JTable(model);
         private final JLabel productsCount = new JLabel("0");
@@ -1801,6 +1999,13 @@ public class POSFrame extends JFrame {
         private final DefaultTableModel model = new DefaultTableModel(
                 new Object[]{"Receipt Number", "Date & Time", "Items", "Total (PHP)", "Status"}, 0) {
             @Override public boolean isCellEditable(int row, int column) { return false; }
+            @Override public Class<?> getColumnClass(int column) {
+                return switch (column) {
+                    case 2 -> Integer.class;
+                    case 3 -> BigDecimal.class;
+                    default -> Object.class;
+                };
+            }
         };
         private final JTable table = new JTable(model);
         private final JLabel summary = new JLabel("Your transaction history");
@@ -1874,7 +2079,7 @@ public class POSFrame extends JFrame {
                     while (rs.next()) {
                         BigDecimal saleTotal = rs.getBigDecimal("total");
                         model.addRow(new Object[]{rs.getString("receipt_no"), rs.getTimestamp("created_at"),
-                                rs.getInt("item_count"), money(saleTotal), rs.getString("status")});
+                                rs.getInt("item_count"), saleTotal, rs.getString("status")});
                         if ("COMPLETED".equalsIgnoreCase(rs.getString("status"))) total = total.add(saleTotal);
                         count++;
                     }
@@ -1965,7 +2170,7 @@ public class POSFrame extends JFrame {
         };
         private final JTable table = new JTable(model);
         private final JLabel txCountLbl = new JLabel("0");
-        private final JLabel completedSalesLbl = new JLabel("PHP 0.00");
+        private final JLabel grossSalesLbl = new JLabel("PHP 0.00");
         private final JLabel refundedSalesLbl = new JLabel("PHP 0.00");
         private final JLabel netSalesLbl = new JLabel("PHP 0.00");
         private final JTextField from = new JTextField(LocalDate.now().toString(), 10);
@@ -2001,9 +2206,9 @@ public class POSFrame extends JFrame {
             JPanel metrics = new JPanel(new GridLayout(1, 4, 12, 0));
             metrics.setOpaque(false);
             metrics.add(metricCard("Transactions", txCountLbl, NAVY));
-            metrics.add(metricCard("Completed Sales", completedSalesLbl, UIStyle.SUCCESS_FG));
-            metrics.add(metricCard("Refunded / Voided", refundedSalesLbl, UIStyle.DANGER_FG));
-            metrics.add(metricCard("Net Revenue", netSalesLbl, UIStyle.TEAL_DARK));
+            metrics.add(metricCard("Sales Before Refunds", grossSalesLbl, UIStyle.SUCCESS_FG));
+            metrics.add(metricCard("Refunds Paid", refundedSalesLbl, UIStyle.DANGER_FG));
+            metrics.add(metricCard("Net Cash Sales", netSalesLbl, UIStyle.TEAL_DARK));
 
             UIStyle.styleTable(table);
             UIStyle.applyStatusBadgeRenderer(table, 7);
@@ -2026,7 +2231,6 @@ public class POSFrame extends JFrame {
         }
 
         void reload() {
-            model.setRowCount(0);
             if (!isAdmin()) return;
 
             try {
@@ -2038,29 +2242,38 @@ public class POSFrame extends JFrame {
                         + "FROM sales s JOIN users u ON s.user_id=u.id "
                         + "LEFT JOIN sale_items si ON s.id=si.sale_id "
                         + "WHERE DATE(s.created_at) BETWEEN ? AND ? GROUP BY s.id ORDER BY s.created_at DESC";
-                BigDecimal completed = BigDecimal.ZERO;
-                BigDecimal refunded = BigDecimal.ZERO;
-                int count = 0;
-                try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+                String refundSql = "SELECT COALESCE(SUM(amount),0) FROM sale_reversals "
+                        + "WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)";
+                BigDecimal gross = BigDecimal.ZERO;
+                BigDecimal refunded;
+                var rows = new java.util.ArrayList<Object[]>();
+                try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql);
+                        PreparedStatement refund = c.prepareStatement(refundSql)) {
                     ps.setDate(1, java.sql.Date.valueOf(d1));
                     ps.setDate(2, java.sql.Date.valueOf(d2));
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) {
                             BigDecimal rowTotal = rs.getBigDecimal("total");
                             String st = rs.getString("status");
-                            model.addRow(new Object[]{rs.getString("receipt_no"), rs.getTimestamp("created_at"),
+                            rows.add(new Object[]{rs.getString("receipt_no"), rs.getTimestamp("created_at"),
                                     rs.getString("username"), rs.getInt("line_count"), rowTotal,
                                     rs.getBigDecimal("tender"), rs.getBigDecimal("change_amount"), st});
-                            if ("COMPLETED".equalsIgnoreCase(st)) completed = completed.add(rowTotal);
-                            else if ("REFUNDED".equalsIgnoreCase(st)) refunded = refunded.add(rowTotal);
-                            count++;
+                            if ("COMPLETED".equals(st) || "REFUNDED".equals(st)) gross = gross.add(rowTotal);
                         }
                     }
+                    refund.setDate(1, java.sql.Date.valueOf(d1));
+                    refund.setDate(2, java.sql.Date.valueOf(d2));
+                    try (ResultSet rs = refund.executeQuery()) {
+                        rs.next();
+                        refunded = rs.getBigDecimal(1);
+                    }
                 }
-                txCountLbl.setText(String.valueOf(count));
-                completedSalesLbl.setText("PHP " + money(completed));
+                model.setRowCount(0);
+                rows.forEach(model::addRow);
+                txCountLbl.setText(String.valueOf(rows.size()));
+                grossSalesLbl.setText("PHP " + money(gross));
                 refundedSalesLbl.setText("PHP " + money(refunded));
-                netSalesLbl.setText("PHP " + money(completed));
+                netSalesLbl.setText("PHP " + money(gross.subtract(refunded)));
             } catch (Exception ex) { error("Report error: " + ex.getMessage()); }
         }
 
@@ -2139,7 +2352,7 @@ public class POSFrame extends JFrame {
         String selected = String.valueOf(presets.getSelectedItem());
         String extra = notes.getText().trim();
         String combined = extra.isEmpty() ? selected : selected + " - " + extra;
-        if (combined.length() > 255) combined = combined.substring(0, 255);
+        if (!checkRefundReasonLength(combined)) return null;
         return combined;
     }
 
@@ -2171,7 +2384,7 @@ public class POSFrame extends JFrame {
             info("Receipt number and refund reason are required.");
             return;
         }
-        if (reason.length() > 255) reason = reason.substring(0, 255);
+        if (!checkRefundReasonLength(reason)) return;
 
         try (Connection c = DB.getConnection();
              PreparedStatement ps = c.prepareStatement("SELECT status,user_id FROM sales WHERE receipt_no=?")) {
@@ -2237,33 +2450,52 @@ public class POSFrame extends JFrame {
         }
     }
 
+    private boolean checkRefundReasonLength(String reason) {
+        if (reason.codePointCount(0, reason.length()) <= 255) return true;
+        info("The full refund reason must be 255 characters or fewer.");
+        return false;
+    }
+
     private void processRefund(String receipt, String reason, int requesterId, int authorizerId) {
+        if (activeSessionId == null) {
+            info("Open a drawer session before paying a cash refund.");
+            return;
+        }
+
+        long refundSessionId = activeSessionId;
+        BigDecimal amount;
+        BigDecimal expectedCash;
         Connection c = null;
         try {
             c = DB.getConnection();
             c.setAutoCommit(false);
+            lockTerminal(c);
+            BigDecimal available = requireOpeningFloat(c, refundSessionId)
+                    .add(drawerActivity(c, refundSessionId).netCash());
 
             long saleId;
-            long originalSessionId;
-            BigDecimal amount;
             try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT id,session_id,total,status FROM sales WHERE receipt_no=? FOR UPDATE")) {
+                    "SELECT id,total,status FROM sales WHERE receipt_no=? AND terminal_id=? FOR UPDATE")) {
                 ps.setString(1, receipt);
+                ps.setInt(2, TERMINAL_ID);
                 try (ResultSet rs = ps.executeQuery()) {
                     if (!rs.next()) throw new SQLException("Sale receipt was not found.");
                     saleId = rs.getLong("id");
-                    originalSessionId = rs.getLong("session_id");
                     amount = rs.getBigDecimal("total");
                     if (!"COMPLETED".equalsIgnoreCase(rs.getString("status")))
                         throw new SQLException("This sale has already been refunded or voided.");
                 }
             }
 
+            if (amount.signum() > 0 && amount.compareTo(available) > 0) {
+                throw new SQLException("Not enough cash in the drawer to pay this refund. Available: PHP " + money(available));
+            }
+
             try (PreparedStatement ps = c.prepareStatement(
                     "INSERT INTO sale_reversals(sale_id,session_id,requester_id,authorizer_id,amount,reason) "
                     + "VALUES(?,?,?,?,?,?)")) {
                 ps.setLong(1, saleId);
-                ps.setLong(2, originalSessionId);
+                ps.setLong(2, refundSessionId);
                 ps.setInt(3, requesterId);
                 ps.setInt(4, authorizerId);
                 ps.setBigDecimal(5, amount);
@@ -2272,7 +2504,7 @@ public class POSFrame extends JFrame {
             }
 
             try (PreparedStatement ps = c.prepareStatement(
-                    "SELECT product_id,product_name_snapshot,quantity FROM sale_items WHERE sale_id=?")) {
+                    "SELECT product_id,product_name_snapshot,quantity FROM sale_items WHERE sale_id=? ORDER BY product_id")) {
                 ps.setLong(1, saleId);
                 try (ResultSet rs = ps.executeQuery()) {
                     while (rs.next()) {
@@ -2295,8 +2527,8 @@ public class POSFrame extends JFrame {
                             movement.setInt(2, requesterId);
                             movement.setLong(3, saleId);
                             movement.setInt(4, quantity);
-                            movement.setString(5, "Refund/void of receipt " + receipt + ": " + reason
-                                    + " (authorized by user ID " + authorizerId + ")");
+                            movement.setString(5, "Refund of receipt " + receipt + " (authorized by user ID "
+                                    + authorizerId + ")");
                             movement.executeUpdate();
                         }
                     }
@@ -2316,24 +2548,30 @@ public class POSFrame extends JFrame {
                 ps.setInt(2, TERMINAL_ID);
                 ps.setString(3, "Refunded receipt " + receipt + " for PHP " + amount
                         + ". Requested by user ID " + requesterId + "; authorized by user ID "
-                        + authorizerId + ". Reason: " + reason);
+                        + authorizerId + ". Paid from session #" + refundSessionId + ". Reason: " + reason);
                 ps.executeUpdate();
             }
 
+            expectedCash = available.subtract(amount);
             c.commit();
-            info("Sale " + receipt + " was successfully refunded.\nInventory quantities have been restored.");
-            if (reportsPanel != null) reportsPanel.reload();
-            if (cashierPanel != null) cashierPanel.reloadProductCards();
         } catch (Exception ex) {
             if (c != null) {
                 try { c.rollback(); } catch (SQLException rollbackEx) { ex.addSuppressed(rollbackEx); }
             }
+            if (ex instanceof SessionUnavailable) endLocalSession();
             error("Refund was not completed: " + ex.getMessage());
+            return;
         } finally {
             if (c != null) {
-                try { c.setAutoCommit(true); c.close(); } catch (SQLException closeEx) { closeEx.printStackTrace(); }
+                try { c.close(); } catch (SQLException closeEx) { closeEx.printStackTrace(); }
             }
         }
+        info("Sale " + receipt + " was successfully refunded."
+                + "\nCash paid out: PHP " + money(amount)
+                + "\nExpected cash in this drawer: PHP " + money(expectedCash)
+                + "\nInventory quantities have been restored.");
+        reportsPanel.reload();
+        cashierPanel.reloadProductCards();
     }
 
     // =========================================================================
@@ -2343,6 +2581,9 @@ public class POSFrame extends JFrame {
         private final DefaultTableModel model = new DefaultTableModel(
                 new Object[]{"ID", "Date & Time", "User", "Terminal", "Action", "Details"}, 0) {
             @Override public boolean isCellEditable(int row, int column) { return false; }
+            @Override public Class<?> getColumnClass(int column) {
+                return column == 0 ? Long.class : Object.class;
+            }
         };
         private final JTable table = new JTable(model);
         private final JTextField from = new JTextField(LocalDate.now().minusDays(30).toString(), 10);
@@ -2399,34 +2640,28 @@ public class POSFrame extends JFrame {
             add(summary, BorderLayout.SOUTH);
 
             apply.addActionListener(e -> reload());
-            refresh.addActionListener(e -> { loadActionFilters(); reload(); });
+            refresh.addActionListener(e -> reload());
             today.addActionListener(e -> {
                 from.setText(LocalDate.now().toString());
                 to.setText(LocalDate.now().toString());
                 reload();
             });
-            loadActionFilters();
             reload();
         }
 
-        private void loadActionFilters() {
-            if (!isAdmin()) return;
+        private void loadActionFilters(Connection connection) throws SQLException {
             String selected = (String) actionFilter.getSelectedItem();
-            actionFilter.removeAllItems();
-            actionFilter.addItem("ALL");
+            DefaultComboBoxModel<String> choices = new DefaultComboBoxModel<>(new String[]{"ALL"});
             String sql = "SELECT DISTINCT action FROM audit_logs ORDER BY action";
-            try (Connection c = DB.getConnection();
-                 PreparedStatement ps = c.prepareStatement(sql);
+            try (PreparedStatement ps = connection.prepareStatement(sql);
                  ResultSet rs = ps.executeQuery()) {
-                while (rs.next()) actionFilter.addItem(rs.getString("action"));
-            } catch (SQLException ex) {
-                error("Could not load audit action filters: " + ex.getMessage());
+                while (rs.next()) choices.addElement(rs.getString("action"));
             }
-            if (selected != null) actionFilter.setSelectedItem(selected);
+            if (choices.getIndexOf(selected) >= 0) choices.setSelectedItem(selected);
+            actionFilter.setModel(choices);
         }
 
         void reload() {
-            model.setRowCount(0);
             if (!isAdmin()) {
                 summary.setText("You do not have permission to view audit logs.");
                 return;
@@ -2436,31 +2671,31 @@ public class POSFrame extends JFrame {
                 LocalDate start = LocalDate.parse(from.getText().trim());
                 LocalDate end = LocalDate.parse(to.getText().trim());
                 if (end.isBefore(start)) throw new IllegalArgumentException("To date must not be before From date.");
-                String selectedAction = (String) actionFilter.getSelectedItem();
-                if (selectedAction == null) selectedAction = "ALL";
-
                 String sql = "SELECT al.id, al.created_at, u.username, t.code, al.action, al.details "
                         + "FROM audit_logs al LEFT JOIN users u ON al.user_id=u.id "
                         + "LEFT JOIN terminals t ON al.terminal_id=t.id "
                         + "WHERE DATE(al.created_at) BETWEEN ? AND ? "
                         + "AND (?='ALL' OR al.action=?) ORDER BY al.created_at DESC, al.id DESC LIMIT 1000";
-                int count = 0;
+                var rows = new java.util.ArrayList<Object[]>();
                 try (Connection c = DB.getConnection(); PreparedStatement ps = c.prepareStatement(sql)) {
+                    loadActionFilters(c);
+                    String selectedAction = (String) actionFilter.getSelectedItem();
                     ps.setDate(1, java.sql.Date.valueOf(start));
                     ps.setDate(2, java.sql.Date.valueOf(end));
                     ps.setString(3, selectedAction);
                     ps.setString(4, selectedAction);
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) {
-                            model.addRow(new Object[]{rs.getLong("id"), rs.getTimestamp("created_at"),
+                            rows.add(new Object[]{rs.getLong("id"), rs.getTimestamp("created_at"),
                                     rs.getString("username") == null ? "(unknown)" : rs.getString("username"),
                                     rs.getString("code"), rs.getString("action"),
                                     rs.getString("details")});
-                            count++;
                         }
                     }
                 }
-                summary.setText("Audit records: " + count + "  •  Maximum displayed: 1,000");
+                model.setRowCount(0);
+                rows.forEach(model::addRow);
+                summary.setText("Audit records: " + rows.size() + "  •  Maximum displayed: 1,000");
             } catch (Exception ex) {
                 error("Audit log error: " + ex.getMessage());
             }
@@ -2468,7 +2703,7 @@ public class POSFrame extends JFrame {
     }
 
     private class ReceiptDialog extends JDialog {
-        ReceiptDialog(JFrame owner, String receipt) {
+        ReceiptDialog(JFrame owner, String receiptNumber, String receipt) {
             super(owner, "Transaction Receipt", true);
             JTextArea area = new JTextArea(receipt, 24, 42);
             area.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
@@ -2484,10 +2719,19 @@ public class POSFrame extends JFrame {
 
             save.addActionListener(e -> {
                 JFileChooser chooser = new JFileChooser();
-                chooser.setSelectedFile(new java.io.File("QuickMart-Receipt.txt"));
+                chooser.setSelectedFile(new java.io.File(receiptNumber + ".txt"));
                 if (chooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
                     try {
-                        java.nio.file.Files.writeString(chooser.getSelectedFile().toPath(), area.getText());
+                        Path destination = chooser.getSelectedFile().toPath();
+                        try {
+                            Files.writeString(destination, area.getText(), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE);
+                        } catch (FileAlreadyExistsException ex) {
+                            int answer = JOptionPane.showConfirmDialog(this,
+                                    "Replace the existing file " + destination.getFileName() + "?",
+                                    "Replace receipt file?", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                            if (answer != JOptionPane.YES_OPTION) return;
+                            Files.writeString(destination, area.getText(), StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE);
+                        }
                         JOptionPane.showMessageDialog(this, "Receipt saved.");
                     } catch (Exception ex) { error("Could not save receipt: " + ex.getMessage()); }
                 }
@@ -2510,3 +2754,6 @@ public class POSFrame extends JFrame {
         }
     }
 }
+
+
+
