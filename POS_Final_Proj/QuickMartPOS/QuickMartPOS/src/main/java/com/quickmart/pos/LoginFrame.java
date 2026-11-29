@@ -1,15 +1,10 @@
-
 package com.quickmart.pos;
 
 import java.awt.*;
 import javax.swing.*;
 import javax.swing.border.EmptyBorder;
-import javax.swing.event.ChangeListener;
 
 public class LoginFrame extends JFrame {
-
-    private static final Color NAVY = new Color(20, 44, 75);
-    private static final Color ORANGE = new Color(234, 111, 48);
 
     private final JTextField username = new JTextField("cashier", 20);
     private final JPasswordField password = new JPasswordField(20);
@@ -17,95 +12,125 @@ public class LoginFrame extends JFrame {
     public LoginFrame() {
         setTitle("QuickMart POS | Sign in");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setSize(440, 390);
+        setSize(450, 440);
         setLocationRelativeTo(null);
         setResizable(false);
 
         JPanel outer = new JPanel(new GridBagLayout());
-        outer.setBackground(new Color(241, 245, 249));
+        outer.setBackground(UIStyle.BG);
 
-        JPanel card = new JPanel();
-        card.setBackground(Color.WHITE);
-        card.setBorder(new EmptyBorder(28, 32, 28, 32));
+        UIStyle.RoundedPanel card = new UIStyle.RoundedPanel(20);
+        card.setBorder(new EmptyBorder(32, 36, 32, 36));
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
 
+        JPanel brandRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
+        brandRow.setOpaque(false);
+        brandRow.setAlignmentX(Component.LEFT_ALIGNMENT);
+        JLabel icon = new JLabel("🛒");
+        icon.setFont(new Font("Segoe UI Emoji", Font.PLAIN, 28));
         JLabel brand = new JLabel("QUICKMART");
-        brand.setFont(new Font("SansSerif", Font.BOLD, 26));
-        brand.setForeground(NAVY);
+        brand.setFont(new Font("SansSerif", Font.BOLD, 24));
+        brand.setForeground(UIStyle.TEAL);
+        brandRow.add(icon);
+        brandRow.add(brand);
 
-        JLabel subtitle = new JLabel("Point of Sale System");
-        subtitle.setForeground(new Color(100, 116, 139));
+        JLabel subtitle = new JLabel("Grocery Point of Sale System  •  Terminal 1");
+        subtitle.setFont(new Font("SansSerif", Font.PLAIN, 12));
+        subtitle.setForeground(UIStyle.MUTED);
+        subtitle.setAlignmentX(Component.LEFT_ALIGNMENT);
 
-        card.add(brand);
+        card.add(brandRow);
         card.add(Box.createVerticalStrut(4));
         card.add(subtitle);
         card.add(Box.createVerticalStrut(24));
 
         card.add(fieldLabel("Username"));
-        username.setMaximumSize(new Dimension(Integer.MAX_VALUE, 38));
+        card.add(Box.createVerticalStrut(6));
+        styleInput(username);
         card.add(username);
 
-        card.add(Box.createVerticalStrut(12));
+        card.add(Box.createVerticalStrut(14));
 
         card.add(fieldLabel("Password"));
-        password.setMaximumSize(new Dimension(Integer.MAX_VALUE, 38));
+        card.add(Box.createVerticalStrut(6));
+        styleInput(password);
+        char defaultEcho = password.getEchoChar();
         card.add(password);
+
+        JCheckBox showPassword = new JCheckBox("Show password");
+        showPassword.setOpaque(false);
+        showPassword.setFont(new Font("SansSerif", Font.PLAIN, 11));
+        showPassword.setForeground(UIStyle.MUTED);
+        showPassword.setAlignmentX(Component.LEFT_ALIGNMENT);
+        showPassword.addActionListener(e ->
+                password.setEchoChar(showPassword.isSelected() ? (char) 0 : defaultEcho));
+        card.add(Box.createVerticalStrut(6));
+        card.add(showPassword);
 
         card.add(Box.createVerticalStrut(20));
 
-        JButton signIn = new JButton("Sign in");
-
-        signIn.setBackground(NAVY);
-        signIn.setForeground(Color.WHITE);
+        JButton signIn = new JButton("Sign in to POS");
+        UIStyle.styleButton(signIn, UIStyle.TEAL, Color.WHITE);
         signIn.setFont(new Font("SansSerif", Font.BOLD, 14));
-        signIn.setFocusPainted(false);
-        signIn.setBorderPainted(false);
-        signIn.setContentAreaFilled(true);
-        signIn.setOpaque(true);
-        signIn.setRolloverEnabled(true);
-        signIn.setCursor(new Cursor(Cursor.HAND_CURSOR));
         signIn.setAlignmentX(Component.LEFT_ALIGNMENT);
-        signIn.setMaximumSize(new Dimension(Integer.MAX_VALUE, 42));
-        signIn.setPreferredSize(new Dimension(300, 42));
+        signIn.setMaximumSize(new Dimension(Integer.MAX_VALUE, 44));
+        signIn.setPreferredSize(new Dimension(320, 44));
 
-        // Navy normally, orange when hovered or pressed.
-        ChangeListener buttonColorListener = e -> {
-            ButtonModel model = signIn.getModel();
-
-            if (model.isRollover() || model.isPressed()) {
-                signIn.setBackground(ORANGE);
-            } else {
-                signIn.setBackground(NAVY);
-            }
-        };
-
-        signIn.getModel().addChangeListener(buttonColorListener);
+        signIn.getModel().addChangeListener(e -> {
+            ButtonModel m = signIn.getModel();
+            signIn.setBackground((m.isRollover() || m.isPressed())
+                    ? UIStyle.TEAL_DARK : UIStyle.TEAL);
+        });
 
         signIn.addActionListener(e -> doLogin());
         password.addActionListener(e -> doLogin());
-
         card.add(signIn);
 
-        JLabel hint = new JLabel(
-            "<html><br>Cashier: cashier / cashier123<br>"
-            + "Admin: admin / admin123</html>"
-        );
-
+        card.add(Box.createVerticalStrut(16));
+        JLabel hint = new JLabel("Demo accounts:  cashier / cashier123   •   admin / admin123");
         hint.setFont(new Font("SansSerif", Font.PLAIN, 11));
-        hint.setForeground(new Color(100, 116, 139));
-
+        hint.setForeground(UIStyle.MUTED);
+        hint.setAlignmentX(Component.LEFT_ALIGNMENT);
         card.add(hint);
 
         outer.add(card);
         setContentPane(outer);
     }
 
+    private void styleInput(JTextField field) {
+        field.setFont(new Font("SansSerif", Font.PLAIN, 13));
+        field.setAlignmentX(Component.LEFT_ALIGNMENT);
+        field.setMaximumSize(new Dimension(Integer.MAX_VALUE, 40));
+        field.setPreferredSize(new Dimension(320, 40));
+        field.setBorder(BorderFactory.createCompoundBorder(
+                BorderFactory.createLineBorder(UIStyle.BORDER),
+                new EmptyBorder(8, 12, 8, 12)));
+    }
+
     private JLabel fieldLabel(String text) {
         JLabel label = new JLabel(text);
         label.setFont(new Font("SansSerif", Font.BOLD, 12));
-        label.setForeground(new Color(51, 65, 85));
+        label.setForeground(UIStyle.INK);
         label.setAlignmentX(Component.LEFT_ALIGNMENT);
         return label;
+    }
+
+    private void logLoginAttempt(Integer userId, String action, String details) {
+        String sql = "INSERT INTO audit_logs(user_id,terminal_id,action,details) VALUES(?,?,?,?)";
+        try (java.sql.Connection c = DB.getConnection();
+             java.sql.PreparedStatement ps = c.prepareStatement(sql)) {
+            if (userId == null) {
+                ps.setNull(1, java.sql.Types.INTEGER);
+            } else {
+                ps.setInt(1, userId);
+            }
+            ps.setInt(2, 1);
+            ps.setString(3, action);
+            ps.setString(4, details);
+            ps.executeUpdate();
+        } catch (java.sql.SQLException ex) {
+            ex.printStackTrace();
+        }
     }
 
     private void doLogin() {
@@ -116,6 +141,8 @@ public class LoginFrame extends JFrame {
             );
 
             if (user == null) {
+                logLoginAttempt(null, "LOGIN_FAILED", "Failed login attempt for username: "
+                        + username.getText().trim());
                 JOptionPane.showMessageDialog(
                     this,
                     "Incorrect username/password or inactive account.",
@@ -125,7 +152,9 @@ public class LoginFrame extends JFrame {
                 return;
             }
 
-            new POSFrame(user).setVisible(true);
+            POSFrame posFrame = new POSFrame(user);
+            logLoginAttempt(user.id(), "LOGIN_SUCCESS", "User " + user.username() + " logged in.");
+            posFrame.setVisible(true);
             dispose();
 
         } catch (Exception ex) {

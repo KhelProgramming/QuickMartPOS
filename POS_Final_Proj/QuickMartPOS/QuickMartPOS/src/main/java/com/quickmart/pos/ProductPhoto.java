@@ -1,3 +1,4 @@
+
 package com.quickmart.pos;
 
 import java.awt.*;
@@ -5,44 +6,61 @@ import java.awt.image.BufferedImage;
 import java.io.*;
 import java.nio.file.Files;
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
 import javax.swing.*;
 import javax.swing.filechooser.FileNameExtensionFilter;
 
 final class ProductPhoto extends JPanel {
-    private static final int PHOTO_SIZE = 384;
+
+    private static final int PHOTO_SIZE = 600;
+    private static final long MAX_FILE_SIZE = 20_000_000L;
+
     private final JLabel thumbnail = new JLabel("No photo", SwingConstants.CENTER);
     private final JButton remove = new JButton("Remove");
+
     private byte[] jpeg;
     private boolean changed;
 
     ProductPhoto(byte[] jpeg) {
         super(new BorderLayout(6, 6));
+
         this.jpeg = jpeg;
-        thumbnail.setPreferredSize(new Dimension(150, 112));
+
+        thumbnail.setPreferredSize(new Dimension(180, 150));
         thumbnail.setOpaque(true);
         thumbnail.setBackground(Color.WHITE);
+        thumbnail.setBorder(BorderFactory.createLineBorder(new Color(220, 220, 220)));
+
         add(thumbnail, BorderLayout.CENTER);
 
         JButton upload = new JButton("Upload Photo");
-        JButton capture = new JButton("Take Photo");
-        JPanel controls = new JPanel();
+
+        JPanel controls = new JPanel(new FlowLayout(FlowLayout.CENTER, 8, 4));
         controls.add(upload);
-        controls.add(capture);
         controls.add(remove);
+
         add(controls, BorderLayout.SOUTH);
+
         upload.addActionListener(event -> upload());
-        capture.addActionListener(event -> takePhoto());
         remove.addActionListener(event -> setPhoto(null));
+
         refresh();
     }
 
-    byte[] jpeg() { return jpeg; }
-    boolean changed() { return changed; }
+    byte[] jpeg() {
+        return jpeg;
+    }
+
+    boolean changed() {
+        return changed;
+    }
 
     private void refresh() {
-        ImageIcon icon = icon(jpeg, 110);
-        thumbnail.setIcon(icon);
-        thumbnail.setText(icon == null ? "No photo" : "");
+        ImageIcon image = icon(jpeg, 130);
+
+        thumbnail.setIcon(image);
+        thumbnail.setText(image == null ? "No photo" : "");
+
         remove.setEnabled(jpeg != null);
     }
 
@@ -54,130 +72,333 @@ final class ProductPhoto extends JPanel {
 
     private void upload() {
         JFileChooser chooser = new JFileChooser();
-        chooser.setFileFilter(new FileNameExtensionFilter("Photos (JPG, PNG)", "jpg", "jpeg", "png"));
-        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) return;
+
+        chooser.setDialogTitle("Choose Product Photo");
+        chooser.setFileFilter(
+                new FileNameExtensionFilter(
+                        "Image Files (JPG, JPEG, PNG)",
+                        "jpg", "jpeg", "png"
+                )
+        );
+
+        if (chooser.showOpenDialog(this) != JFileChooser.APPROVE_OPTION) {
+            return;
+        }
+
         File file = chooser.getSelectedFile();
-        preparePhoto(() -> {
-            if (Files.size(file.toPath()) > 20_000_000) throw new IOException("Choose a photo under 20 MB.");
-            try (var input = ImageIO.createImageInputStream(file)) {
-                if (input == null) throw new IOException("Could not read the selected file.");
-                var readers = ImageIO.getImageReaders(input);
-                if (!readers.hasNext()) throw new IOException("Choose a readable image.");
-                var reader = readers.next();
-                try {
-                    reader.setInput(input, true, true);
-                    int maxSide = Math.max(reader.getWidth(0), reader.getHeight(0));
-                    int step = 1 + (maxSide - 1) / 1600;
-                    var options = reader.getDefaultReadParam();
-                    options.setSourceSubsampling(step, step, 0, 0);
-                    return reader.read(0, options);
-                } finally {
-                    reader.dispose();
-                }
-            }
-        }, false);
+
+        preparePhoto(() -> readImage(file));
     }
 
-    private void takePhoto() {
-        while (true) {
-            BufferedImage photo = CameraDialog.takePhoto(this);
-            if (photo == null || !preparePhoto(() -> photo, true)) return;
+    private BufferedImage readImage(File file) throws IOException {
+        if (Files.size(file.toPath()) > MAX_FILE_SIZE) {
+            throw new IOException("Choose an image smaller than 20 MB.");
+        }
+
+        try (var input = ImageIO.createImageInputStream(file)) {
+
+            if (input == null) {
+                throw new IOException("Could not read the selected image.");
+            }
+
+            var readers = ImageIO.getImageReaders(input);
+
+            if (!readers.hasNext()) {
+                throw new IOException("Please choose a valid JPG or PNG image.");
+            }
+
+            ImageReader reader = readers.next();
+
+            try {
+                reader.setInput(input, true, true);
+
+                int width = reader.getWidth(0);
+                int height = reader.getHeight(0);
+
+                if (width <= 0 || height <= 0) {
+                    throw new IOException("Invalid image dimensions.");
+                }
+
+                int maxSide = Math.max(width, height);
+                int sampleSize = Math.max(1, (maxSide + 1599) / 1600);
+
+                var options = reader.getDefaultReadParam();
+                options.setSourceSubsampling(sampleSize, sampleSize, 0, 0);
+
+                BufferedImage image = reader.read(0, options);
+
+                if (image == null) {
+                    throw new IOException("Could not decode the selected image.");
+                }
+
+                return image;
+
+            } finally {
+                reader.dispose();
+            }
         }
     }
 
-    private boolean preparePhoto(PhotoInput input, boolean fromCamera) {
-        JDialog progress = new JDialog(SwingUtilities.getWindowAncestor(this), "Preparing Photo",
-                Dialog.ModalityType.APPLICATION_MODAL);
+    private void preparePhoto(PhotoInput input) {
+
+        JDialog progress = new JDialog(
+                SwingUtilities.getWindowAncestor(this),
+                "Preparing Photo",
+                Dialog.ModalityType.APPLICATION_MODAL
+        );
+
         progress.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-        JLabel progressLabel = new JLabel("  Preparing your product photo…  ");
-        progressLabel.setBorder(BorderFactory.createEmptyBorder(14, 12, 14, 12));
-        progress.add(progressLabel);
+
+        JLabel message = new JLabel("  Preparing your product photo...  ");
+        message.setBorder(BorderFactory.createEmptyBorder(14, 12, 14, 12));
+
+        progress.add(message);
         progress.pack();
         progress.setLocationRelativeTo(this);
+
         SwingWorker<ProcessedPhoto, Void> worker = new SwingWorker<>() {
-            @Override protected ProcessedPhoto doInBackground() throws Exception {
+
+            @Override
+            protected ProcessedPhoto doInBackground() throws Exception {
+
                 BufferedImage source = input.read();
+
                 BufferedImage original = onWhiteCanvas(source);
+
                 try {
                     BufferedImage foreground = PhotoBackground.remove(source);
-                    return new ProcessedPhoto(original, foreground, "Preview the white-background result.");
+
+                    if (foreground != null) {
+                        BufferedImage whiteBackground = onWhiteCanvas(foreground);
+
+                        return new ProcessedPhoto(
+                                original,
+                                whiteBackground,
+                                "The background has been removed successfully."
+                        );
+                    }
+
                 } catch (Exception | LinkageError ex) {
-                    return new ProcessedPhoto(original, null, "Background removal could not finish. You can keep the original.");
+                    // Keep the original image if background removal fails.
                 }
+
+                return new ProcessedPhoto(
+                        original,
+                        null,
+                        "Automatic background removal was unavailable. You can still use the image on a white background."
+                );
             }
 
-            @Override protected void done() {
+            @Override
+            protected void done() {
                 progress.dispose();
             }
         };
+
         worker.execute();
         progress.setVisible(true);
+
         try {
             ProcessedPhoto result = worker.get();
-            boolean cutout = result.foreground() != null;
-            JPanel panel = new JPanel(new BorderLayout(8, 8));
-            BufferedImage preview = cutout ? result.foreground() : result.original();
-            panel.add(new JLabel(new ImageIcon(resize(preview, 230, 230, BufferedImage.TYPE_INT_RGB))),
-                    BorderLayout.CENTER);
-            panel.add(new JLabel(result.message()), BorderLayout.SOUTH);
-            String preferred = cutout ? "Use White Background" : "Keep Original";
-            Object[] buttons = cutout
-                    ? new Object[]{preferred, "Keep Original", fromCamera ? "Retake" : "Cancel"}
-                    : new Object[]{preferred, fromCamera ? "Retake" : "Cancel"};
-            int choice = JOptionPane.showOptionDialog(this, panel, "Product Photo Preview",
-                    JOptionPane.DEFAULT_OPTION, JOptionPane.PLAIN_MESSAGE, null, buttons, preferred);
-            if (choice == buttons.length - 1) return fromCamera;
-            if (choice >= 0) {
-                setPhoto(toJpeg(choice == 0 ? preview : result.original()));
+
+            boolean backgroundRemoved = result.foreground() != null;
+
+            BufferedImage preview = backgroundRemoved
+                    ? result.foreground()
+                    : result.original();
+
+            JPanel previewPanel = new JPanel(new BorderLayout(8, 8));
+
+            JLabel imageLabel = new JLabel(
+                    new ImageIcon(resize(
+                            preview,
+                            260,
+                            260,
+                            BufferedImage.TYPE_INT_RGB
+                    )),
+                    SwingConstants.CENTER
+            );
+
+            imageLabel.setOpaque(true);
+            imageLabel.setBackground(Color.WHITE);
+            imageLabel.setBorder(
+                    BorderFactory.createLineBorder(new Color(220, 220, 220))
+            );
+
+            previewPanel.add(imageLabel, BorderLayout.CENTER);
+
+            JLabel status = new JLabel(
+                    result.message(),
+                    SwingConstants.CENTER
+            );
+
+            previewPanel.add(status, BorderLayout.SOUTH);
+
+            String acceptText = backgroundRemoved
+                    ? "Use White Background"
+                    : "Use Image";
+
+            Object[] buttons = {
+                    acceptText,
+                    "Cancel"
+            };
+
+            int choice = JOptionPane.showOptionDialog(
+                    this,
+                    previewPanel,
+                    "Product Photo Preview",
+                    JOptionPane.DEFAULT_OPTION,
+                    JOptionPane.PLAIN_MESSAGE,
+                    null,
+                    buttons,
+                    acceptText
+            );
+
+            if (choice == 0) {
+                setPhoto(toJpeg(preview));
             }
+
         } catch (Exception ex) {
-            Throwable cause = ex.getCause() == null ? ex : ex.getCause();
-            JOptionPane.showMessageDialog(this, "Could not open photo: " + cause.getMessage(),
-                    "Product Photo", JOptionPane.ERROR_MESSAGE);
+
+            Throwable cause = ex.getCause() == null
+                    ? ex
+                    : ex.getCause();
+
+            JOptionPane.showMessageDialog(
+                    this,
+                    "Could not prepare the selected photo:\n"
+                            + cause.getMessage(),
+                    "Product Photo",
+                    JOptionPane.ERROR_MESSAGE
+            );
         }
-        return false;
     }
 
+    /**
+     * Places an image in the center of a square white canvas.
+     * The image keeps its original proportions.
+     */
     static BufferedImage onWhiteCanvas(BufferedImage image) {
-        BufferedImage result = new BufferedImage(PHOTO_SIZE, PHOTO_SIZE, BufferedImage.TYPE_INT_RGB);
+
+        BufferedImage result = new BufferedImage(
+                PHOTO_SIZE,
+                PHOTO_SIZE,
+                BufferedImage.TYPE_INT_RGB
+        );
+
         Graphics2D graphics = result.createGraphics();
+
         graphics.setColor(Color.WHITE);
         graphics.fillRect(0, 0, PHOTO_SIZE, PHOTO_SIZE);
-        graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-        double scale = (PHOTO_SIZE - 32.0) / Math.max(image.getWidth(), image.getHeight());
-        int width = Math.max(1, (int) Math.round(scale * image.getWidth()));
-        int height = Math.max(1, (int) Math.round(scale * image.getHeight()));
-        graphics.drawImage(image, (PHOTO_SIZE - width) / 2, (PHOTO_SIZE - height) / 2, width, height, null);
+
+        graphics.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BICUBIC
+        );
+
+        graphics.setRenderingHint(
+                RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY
+        );
+
+        graphics.setRenderingHint(
+                RenderingHints.KEY_ANTIALIASING,
+                RenderingHints.VALUE_ANTIALIAS_ON
+        );
+
+        double scale = (PHOTO_SIZE - 32.0)
+                / Math.max(image.getWidth(), image.getHeight());
+
+        int width = Math.max(
+                1,
+                (int) Math.round(scale * image.getWidth())
+        );
+
+        int height = Math.max(
+                1,
+                (int) Math.round(scale * image.getHeight())
+        );
+
+        int x = (PHOTO_SIZE - width) / 2;
+        int y = (PHOTO_SIZE - height) / 2;
+
+        graphics.drawImage(image, x, y, width, height, null);
+
         graphics.dispose();
+
         return result;
     }
 
     static ImageIcon icon(byte[] jpeg, int size) {
-        if (jpeg == null) return null;
+
+        if (jpeg == null) {
+            return null;
+        }
+
         try {
-            BufferedImage image = ImageIO.read(new ByteArrayInputStream(jpeg));
-            return image == null ? null : new ImageIcon(resize(image, size, size, BufferedImage.TYPE_INT_RGB));
+            BufferedImage image = ImageIO.read(
+                    new ByteArrayInputStream(jpeg)
+            );
+
+            if (image == null) {
+                return null;
+            }
+
+            return new ImageIcon(
+                    resize(
+                            image,
+                            size,
+                            size,
+                            BufferedImage.TYPE_INT_RGB
+                    )
+            );
+
         } catch (IOException ex) {
             return null;
         }
     }
 
     static byte[] toJpeg(BufferedImage image) throws IOException {
+
         ByteArrayOutputStream output = new ByteArrayOutputStream();
-        if (!ImageIO.write(image, "jpeg", output)) throw new IOException("JPEG encoding unavailable.");
+
+        if (!ImageIO.write(image, "jpeg", output)) {
+            throw new IOException("JPEG encoding unavailable.");
+        }
+
         return output.toByteArray();
     }
 
-    static BufferedImage resize(BufferedImage source, int width, int height, int type) {
+    static BufferedImage resize(
+            BufferedImage source,
+            int width,
+            int height,
+            int type
+    ) {
+
         BufferedImage result = new BufferedImage(width, height, type);
+
         Graphics2D graphics = result.createGraphics();
+
         if (type == BufferedImage.TYPE_INT_RGB) {
             graphics.setColor(Color.WHITE);
             graphics.fillRect(0, 0, width, height);
         }
-        graphics.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+
+        graphics.setRenderingHint(
+                RenderingHints.KEY_INTERPOLATION,
+                RenderingHints.VALUE_INTERPOLATION_BICUBIC
+        );
+
+        graphics.setRenderingHint(
+                RenderingHints.KEY_RENDERING,
+                RenderingHints.VALUE_RENDER_QUALITY
+        );
+
         graphics.drawImage(source, 0, 0, width, height, null);
+
         graphics.dispose();
+
         return result;
     }
 
@@ -186,5 +407,9 @@ final class ProductPhoto extends JPanel {
         BufferedImage read() throws IOException;
     }
 
-    private record ProcessedPhoto(BufferedImage original, BufferedImage foreground, String message) {}
+    private record ProcessedPhoto(
+            BufferedImage original,
+            BufferedImage foreground,
+            String message
+    ) {}
 }
