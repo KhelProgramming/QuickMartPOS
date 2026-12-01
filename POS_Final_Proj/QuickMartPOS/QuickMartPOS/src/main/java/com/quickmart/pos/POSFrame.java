@@ -35,6 +35,7 @@ public class POSFrame extends JFrame {
     }
 
     private Long activeSessionId;
+    private boolean leaving;
     private UIStyle.PillLabel headerSessionPill;
 
     private final CashierPanel cashierPanel;
@@ -51,7 +52,12 @@ public class POSFrame extends JFrame {
     public POSFrame(Auth.User user) throws SQLException {
         this.user = user;
         setTitle("QuickMart POS | Terminal 1");
-        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new WindowAdapter() {
+            @Override public void windowClosing(WindowEvent event) {
+                leavePos(false);
+            }
+        });
         setMinimumSize(new Dimension(1220, 760));
         setSize(1440, 900);
         setLocationRelativeTo(null);
@@ -148,7 +154,7 @@ public class POSFrame extends JFrame {
         JButton signOut = new JButton("Sign out");
         signOut.putClientProperty("quickmart.customButton", Boolean.TRUE);
         UIStyle.styleButton(signOut, UIStyle.DANGER_BG, UIStyle.DANGER_FG);
-        signOut.addActionListener(e -> signOut());
+        signOut.addActionListener(e -> leavePos(true));
 
         right.add(who);
         right.add(headerSessionPill);
@@ -666,18 +672,30 @@ public class POSFrame extends JFrame {
         }
     }
 
-    private void signOut() {
-        if (activeSessionId != null) {
-            int answer = JOptionPane.showConfirmDialog(this,
-                    "A cashier session is still open. Close it before signing out?",
-                    "Open session", JOptionPane.YES_NO_OPTION);
-            if (answer != JOptionPane.YES_OPTION) return;
-            closeSession();
-            if (activeSessionId != null) return;
+    private void leavePos(boolean returnToLogin) {
+        if (leaving) return;
+        leaving = true;
+        try {
+            if (activeSessionId != null) {
+                String action = returnToLogin ? "signing out" : "exiting";
+                int answer = JOptionPane.showConfirmDialog(this,
+                        "A cashier session is still open. Close it before " + action + "?",
+                        "Open session", JOptionPane.YES_NO_OPTION);
+                if (answer != JOptionPane.YES_OPTION) return;
+                closeSession();
+                if (activeSessionId != null) return;
+            }
+
+            try (Connection connection = DB.getConnection()) {
+                audit(connection, "LOGOUT", "User " + user.username() + " logged out.");
+            }
+            dispose();
+            if (returnToLogin) new LoginFrame().setVisible(true);
+        } catch (SQLException ex) {
+            error("Could not record logout. Please try again. " + ex.getMessage());
+        } finally {
+            leaving = false;
         }
-        audit("LOGOUT", "User " + user.username() + " logged out.");
-        dispose();
-        new LoginFrame().setVisible(true);
     }
 
     private void info(String text) {
